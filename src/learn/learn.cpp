@@ -36,6 +36,7 @@
 
 #include "syzygy/tbprobe.h"
 
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>    // std::exp(),std::pow(),std::log()
@@ -130,6 +131,174 @@ namespace Learner
         {
             file = Path::combine(base_dir, file);
         }
+    }
+
+    // Extract the Leela training timestamp in minutes.
+    // Expected filename:
+    // training-runN-testN-YYYYMMDD-HHMM.binpack
+    static std::optional<int64_t> get_leela_timestamp(
+        const std::string& filename)
+    {
+        static const std::regex pattern(
+            R"(^training-run[0-9]+-test[0-9]+-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})\.binpack$)");
+
+        const std::string name =
+            sys::path(filename).filename().generic_string();
+
+        std::smatch match;
+
+        if (!std::regex_match(name, match, pattern))
+            return std::nullopt;
+
+        const int year   = std::stoi(match[1].str());
+        const int month  = std::stoi(match[2].str());
+        const int day    = std::stoi(match[3].str());
+        const int hour   = std::stoi(match[4].str());
+        const int minute = std::stoi(match[5].str());
+
+        if (year < 1 || month < 1 || month > 12
+            || hour > 23 || minute > 59)
+            return std::nullopt;
+
+        const bool leap_year =
+            year % 4 == 0
+            && (year % 100 != 0 || year % 400 == 0);
+
+        const int days_in_month[] = {
+            31, leap_year ? 29 : 28, 31, 30,
+            31, 30, 31, 31, 30, 31, 30, 31
+        };
+
+        if (day < 1 || day > days_in_month[month - 1])
+            return std::nullopt;
+
+        // Number of days in all preceding Gregorian years.
+        const int64_t y = year - 1;
+
+        int64_t days =
+            365 * y + y / 4 - y / 100 + y / 400;
+
+        for (int m = 1; m < month; ++m)
+            days += days_in_month[m - 1];
+
+        days += day - 1;
+
+        return days * 1440 + hour * 60 + minute;
+    }
+
+    // Prepare an age-weighted cyclic filename sequence.
+    static bool prepare_leela_age_files(
+        std::vector<std::string>& filenames,
+        int leela_age)
+    {
+        if (leela_age == 0)
+            return true;
+
+        // Maximum theoretical duplication at Leela_age 100.
+        static constexpr double max_weight = 4.0;
+
+        struct LeelaFile
+        {
+            std::string filename;
+            int64_t timestamp;
+        };
+
+        struct QueueEntry
+        {
+            size_t file_index;
+            double priority;
+        };
+
+        std::vector<LeelaFile> files;
+
+        files.reserve(filenames.size());
+
+        for (const auto& filename : filenames)
+        {
+            const auto timestamp = get_leela_timestamp(filename);
+
+            if (!timestamp.has_value())
+                return false;
+
+            files.push_back({ filename, *timestamp });
+        }
+
+        if (files.empty())
+            return false;
+
+        // Sort the original files from youngest to oldest.
+        std::sort(files.begin(), files.end(),
+            [](const LeelaFile& a, const LeelaFile& b)
+            {
+                if (a.timestamp != b.timestamp)
+                    return a.timestamp > b.timestamp;
+
+                return a.filename < b.filename;
+            });
+
+        const int64_t newest = files.front().timestamp;
+        const int64_t oldest = files.back().timestamp;
+        const int64_t span = newest - oldest;
+
+        const double strength =
+            static_cast<double>(leela_age) / 100.0;
+
+        std::vector<QueueEntry> queue;
+
+        queue.reserve(files.size());
+
+        double cumulative_weight = 0.0;
+        size_t allocated = 0;
+
+        for (size_t i = 0; i < files.size(); ++i)
+        {
+            const double recency =
+                span > 0
+                ? static_cast<double>(files[i].timestamp - oldest)
+                    / static_cast<double>(span)
+                : 0.0;
+
+            const double weight =
+                std::pow(max_weight, strength * recency);
+
+            // Cumulative residual rounding.
+            cumulative_weight += weight;
+
+            const size_t target = static_cast<size_t>(
+                std::floor(cumulative_weight + 0.5));
+
+            const size_t occurrences = target - allocated;
+
+            allocated = target;
+
+            // Distribute repeated occurrences throughout the queue.
+            for (size_t k = 0; k < occurrences; ++k)
+            {
+                const double priority =
+                    recency - static_cast<double>(k)
+                    / static_cast<double>(occurrences);
+
+                queue.push_back({ i, priority });
+            }
+        }
+
+        // Chronologically preferred ordering of all occurrences.
+        std::sort(queue.begin(), queue.end(),
+            [](const QueueEntry& a, const QueueEntry& b)
+            {
+                if (a.priority != b.priority)
+                    return a.priority > b.priority;
+
+                return a.file_index < b.file_index;
+            });
+
+        filenames.clear();
+        filenames.reserve(queue.size());
+
+        for (const auto& entry : queue)
+            filenames.push_back(files[entry.file_index].filename);
+
+        return true;
     }
 
     static double calculate_lambda(double teacher_signal)
@@ -514,6 +683,9 @@ namespace Learner
             bool save_only_once = false;
 
             bool shuffle = true;
+
+            // Leela training data recency preference (0 = disabled).
+            int leela_age = 0;
 
             bool verbose = false;
 
@@ -1519,6 +1691,15 @@ namespace Learner
             else if (option == "save_only_once") params.save_only_once = true;
             else if (option == "no_shuffle") params.shuffle = false;
 
+            else if (option == "Leela_age")
+            {
+                if (!(is >> params.leela_age))
+                {
+                    out << "ERROR: Invalid Leela_age value." << endl;
+                    return;
+                }
+            }
+
             else if (option == "nn_batch_size") is >> params.nn_batch_size;
             else if (option == "nn_batch_size_min") is >> params.nn_batch_size_min;
             else if (option == "nn_batch_size_variable") params.nn_batch_size_variable = true;
@@ -1578,6 +1759,12 @@ namespace Learner
             return;
         }
 
+        if (params.leela_age < 0 || params.leela_age > 100)
+        {
+            out << "ERROR: Leela_age must be between 0 and 100." << endl;
+            return;
+        }
+
         params.nn_batch_size_precise = static_cast<double>(params.nn_batch_size);
 
         out << "INFO: Executing learn command\n";
@@ -1597,6 +1784,27 @@ namespace Learner
         }
         rebase_files(params.filenames, base_dir);
 
+        if (params.leela_age > 0)
+        {
+            const size_t original_file_count = params.filenames.size();
+
+            if (!prepare_leela_age_files(params.filenames, params.leela_age))
+            {
+                out << "ERROR: Leela_age requires valid Leela binpack filenames."
+                    << endl;
+                return;
+            }
+
+            out << "INFO (Leela_age): Prepared age-weighted file queue.\n";
+            out << "  - original file entries   : " << original_file_count << endl;
+            out << "  - weighted file entries   : " << params.filenames.size() << endl;
+            out << "  - additional file entries : "
+                << params.filenames.size() - original_file_count << endl;
+            out << "  - queue expansion factor  : "
+                << static_cast<double>(params.filenames.size())
+                    / static_cast<double>(original_file_count) << endl;
+        }
+
         out << "INFO: Input files:\n";
         for (auto s : params.filenames)
             out << "  - " << s << '\n';
@@ -1612,6 +1820,11 @@ namespace Learner
         out << "  - eval limit               : " << params.eval_limit << endl;
         out << "  - save only once           : " << (params.save_only_once ? "true" : "false") << endl;
         out << "  - shuffle on read          : " << (params.shuffle ? "true" : "false") << endl;
+
+        if (params.leela_age > 0)
+        {
+            out << "  - Leela_age                : " << params.leela_age << endl;
+        }
 
         out << "  - Loss Function            : " << LOSS_FUNCTION << endl;
         out << "  - minibatch size           : " << params.mini_batch_size << endl;
