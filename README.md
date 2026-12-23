@@ -44,6 +44,20 @@ Additional options:
 
 - `blas=[yes/no]` - whether to use an external BLAS library. Default is `no`. Using an external BLAS library may have a significantly improve learning performance and by default expects openBLAS to be installed.
 
+### Building Instructions for Windows
+
+The Vafra Windows AVX2 trainer is built using MSYS2 UCRT64, GCC and OpenBLAS.
+
+From the repository root, in the MSYS2 UCRT64 terminal, run:
+
+```bash
+bash makefish.sh
+```
+
+The build script checks for the required packages and builds the trainer with AVX2 and BLAS support. The OpenBLAS include directory is selected using the MSYS2 environment's `MINGW_PREFIX`.
+
+When switching between MSYS2 compiler environments, clean any previously compiled object files before rebuilding. Do not mix MINGW64 and UCRT64 libraries.
+
 ### Building Instructions for Mac
 
 1. Ensure that you have OpenBlas Installed
@@ -111,6 +125,40 @@ learn targetdir trainingdata epochs 10000 batchsize 1000000 use_draw_in_training
 This will utilize training data files in the "trainingdata" directory and validation data from file "validationdata\val.bin". Produced nets are saved in the "evalsave" folder.
 
 More information about learn and available parameters can be found in the [docs](docs/learn.md)
+
+#### Experimental Shallow-Search PV Walking
+
+The optional `pvwalk_search_depth` learning parameter extends the tactical horizon used to select the position presented to the NNUE trainer.
+
+| Value | Behaviour |
+| --- | --- |
+| `0` (default) | Existing quiescence-only search |
+| `1` | Shallow search to nominal depth 1 |
+| `2` | Shallow search to nominal depth 2 |
+| `3` | Shallow search to nominal depth 3 |
+| `4` | Shallow search to nominal depth 4 |
+
+Positive depths use the existing search implementation, including its quiescence search at the search frontier.
+
+The trainer compares the static evaluation of the root position with the searched evaluation, both expressed from the root side-to-move perspective. If the search improves the evaluation by more than `quiescence_threshold` and returns a non-empty principal variation, the trainer follows that variation before selecting the training position.
+
+The objective is to reduce the effect of unresolved tactical circumstances on NNUE training, rather than to make the evaluation invariant under a move.
+
+For example, add the following parameters to the `learn` command:
+
+```
+use_pure_net_eval pvwalk_search_depth 1 quiescence_threshold 300
+```
+
+Positive search depths require both `use_pure_net_eval` and the UCI option `Use NNUE` set to `pure`. The recommended training configuration disables the transposition table and pruning at shallow depth.
+
+The selected PV-walk depth is applied during both training and validation. It is independent of `shallow_search_depth`, which controls the search used for measuring move agreement with the teacher during validation.
+
+The default value of zero preserves the previous PV-walking behaviour. The `assume_quiet` option bypasses adaptive PV walking.
+
+Shallow-search PV walking can be combined with experimental `Leela_age` weighted sampling and learning-rate warmup.
+
+An initial depth-1 training test was successfully performed on an AMD Ryzen 5 4600H processor. The effect on network quality, training efficiency and playing strength remains experimental.
 
 #### Reinforcement Learning
 
