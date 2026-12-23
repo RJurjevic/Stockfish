@@ -713,6 +713,7 @@ namespace Learner
             int shallow_search_depth = 1;
 
             int quiescence_threshold = 30;
+            int pvwalk_search_depth = 0;
 
             double learning_rate = 1.0;
             double learning_rate_min = 0.0;
@@ -802,7 +803,7 @@ namespace Learner
 
         void update_weights(const PSVector& psv, uint64_t epoch);
 
-        void calc_loss(const PSVector& psv, uint64_t epoch, int shallow_search_depth, bool smart_fen_skipping, bool assume_quiet, bool use_pure_net_eval, int quiescence_threshold);
+        void calc_loss(const PSVector& psv, uint64_t epoch, int shallow_search_depth, bool smart_fen_skipping, bool assume_quiet, bool use_pure_net_eval, int quiescence_threshold, int pvwalk_search_depth);
 
         void calc_loss_worker(
             Thread& th,
@@ -816,7 +817,8 @@ namespace Learner
             atomic<int>& move_accord_count,
             bool assume_quiet,
             bool use_pure_net_eval,
-            int quiescence_threshold
+            int quiescence_threshold,
+            int pvwalk_search_depth
         );
 
         Value get_shallow_value(Position& pos);
@@ -929,7 +931,8 @@ namespace Learner
                 params.smart_fen_skipping,
                 params.assume_quiet,
                 params.use_pure_net_eval,
-                params.quiescence_threshold);
+                params.quiescence_threshold,
+                params.pvwalk_search_depth);
 
             if (params.lr_warmup_epochs == 0)
             {
@@ -1049,34 +1052,36 @@ namespace Learner
                     goto RETRY_READ;
             }
 
-            // Perform quiescence search only for non-quiet positions
+            // Perform adaptive PV-walk search unless positions are assumed quiet
             if (!params.assume_quiet)
             {
                 // Evaluate the position using the selected evaluation mode
-                // This gives a static evaluation before quiescence search
+                // This gives a static evaluation before PV-walk search
                 Value val;
                 if (params.use_pure_net_eval)
                     val = Eval::evaluate(pos);  // Pure NNUE evaluation
                 else
                     val = Eval::evaluate_hybrid(pos);  // Hybrid evaluation
-                // Perform quiescence search from the root position
+                // Perform the selected PV-walk search from the root position
                 ValueAndPV res;
-                if (params.use_pure_net_eval)
+                if (params.pvwalk_search_depth > 0)
+                    res = Search::search(pos, params.pvwalk_search_depth);  // Pure NNUE shallow search
+                else if (params.use_pure_net_eval)
                     res = Search::qsearch(pos);  // Pure NNUE qsearch
                 else
                     res = Search::qsearch_hybrid(pos);  // Hybrid qsearch
                 const auto [valq, pv] = res;
-                // PV-walk only when qsearch improves on the static eval (side-to-move POV),
-                // indicating a likely non-quiet position with tactical exchanges.
+                // PV-walk only when the search improves on the static eval (side-to-move POV),
+                // indicating a likely non-quiet position with tactical opportunities.
                 if (!pv.empty() && (valq - val > params.quiescence_threshold))
                 {
                     int ply = 0;
-                    // Apply further moves along the quiescence PV to reach a quiet position
+                    // Apply moves along the search PV towards a quieter position
                     for (auto m : pv)
                     {
                         pos.do_move(m, state[ply++]);
                     }
-                    // Increment quiescence counters
+                    // Increment PV-walk counters
                     pvwalk_count.fetch_add(1, std::memory_order_relaxed);
                     const uint32_t pvlen = (uint32_t)pv.size();
                     pvwalk_ply_sum.fetch_add(pvlen, std::memory_order_relaxed);
@@ -1176,13 +1181,13 @@ namespace Learner
             loss_output_count = 0;
 
             // loss calculation
-            calc_loss(psv, epoch, params.shallow_search_depth, params.smart_fen_skipping, params.assume_quiet, params.use_pure_net_eval, params.quiescence_threshold);
+            calc_loss(psv, epoch, params.shallow_search_depth, params.smart_fen_skipping, params.assume_quiet, params.use_pure_net_eval, params.quiescence_threshold, params.pvwalk_search_depth);
 
             Eval::NNUE::check_health();
         }
     }
 
-    void LearnerThink::calc_loss(const PSVector& psv, uint64_t epoch, int shallow_search_depth, bool smart_fen_skipping, bool assume_quiet, bool use_pure_net_eval, int quiescence_threshold)
+    void LearnerThink::calc_loss(const PSVector& psv, uint64_t epoch, int shallow_search_depth, bool smart_fen_skipping, bool assume_quiet, bool use_pure_net_eval, int quiescence_threshold, int pvwalk_search_depth)
     {
         TT.new_search();
         TimePoint elapsed = now() - Search::Limits.startTime + 1;
@@ -1274,7 +1279,8 @@ namespace Learner
                 move_accord_count,
                 assume_quiet,
                 use_pure_net_eval,
-                quiescence_threshold
+                quiescence_threshold,
+                pvwalk_search_depth
             );
         });
         Threads.wait_for_workers_finished();
@@ -1324,7 +1330,8 @@ namespace Learner
         atomic<int>& move_accord_count,
         bool assume_quiet,
         bool use_pure_net_eval,
-        int quiescence_threshold
+        int quiescence_threshold,
+        int pvwalk_search_depth
     )
     {
         Loss local_loss_sum{};
@@ -1380,29 +1387,31 @@ namespace Learner
             if (shallow_pv.size() > 0 && (uint16_t)shallow_pv[0] == ps.move)
                 root_move_accord = true;
 
-            // Perform quiescence search only for non-quiet positions
+            // Perform adaptive PV-walk search unless positions are assumed quiet
             if (!assume_quiet)
             {
                 // Evaluate the position using the selected evaluation mode
-                // This gives a static evaluation before quiescence search
+                // This gives a static evaluation before PV-walk search
                 Value val;
                 if (use_pure_net_eval)
                     val = Eval::evaluate(pos);  // Pure NNUE evaluation
                 else
                     val = Eval::evaluate_hybrid(pos);  // Hybrid evaluation
-                // Perform quiescence search from the root position
+                // Perform the selected PV-walk search from the root position
                 ValueAndPV res;
-                if (use_pure_net_eval)
+                if (pvwalk_search_depth > 0)
+                    res = Search::search(pos, pvwalk_search_depth);  // Pure NNUE shallow search
+                else if (use_pure_net_eval)
                     res = Search::qsearch(pos);  // Pure NNUE qsearch
                 else
                     res = Search::qsearch_hybrid(pos);  // Hybrid qsearch
                 const auto [valq, pv] = res;
-                // PV-walk only when qsearch improves on the static eval (side-to-move POV),
-                // indicating a likely non-quiet position with tactical exchanges.
+                // PV-walk only when the search improves on the static eval (side-to-move POV),
+                // indicating a likely non-quiet position with tactical opportunities.
                 if (!pv.empty() && (valq - val > quiescence_threshold))
                 {
                     int ply = 0;
-                    // Apply further moves along the quiescence PV to reach a quiet position
+                    // Apply moves along the search PV towards a quieter position
                     for (auto m : pv)
                     {
                         pos.do_move(m, state[ply++]);
@@ -1744,6 +1753,14 @@ namespace Learner
             else if (option == "shallow_search_depth") is >> params.shallow_search_depth;
 
             else if (option == "quiescence_threshold") is >> params.quiescence_threshold;
+            else if (option == "pvwalk_search_depth")
+            {
+                if (!(is >> params.pvwalk_search_depth))
+                {
+                    out << "ERROR: Invalid pvwalk_search_depth value." << endl;
+                    return;
+                }
+            }
 
             else
             {
@@ -1762,6 +1779,24 @@ namespace Learner
         if (params.leela_age < 0 || params.leela_age > 100)
         {
             out << "ERROR: Leela_age must be between 0 and 100." << endl;
+            return;
+        }
+
+        if (params.pvwalk_search_depth < 0 || params.pvwalk_search_depth > 4)
+        {
+            out << "ERROR: pvwalk_search_depth must be between 0 and 4." << endl;
+            return;
+        }
+
+        if (params.pvwalk_search_depth > 0 && !params.use_pure_net_eval)
+        {
+            out << "ERROR: Positive pvwalk_search_depth requires use_pure_net_eval." << endl;
+            return;
+        }
+
+        if (params.pvwalk_search_depth > 0 && Eval::NNUE::useNNUE != Eval::NNUE::UseNNUEMode::Pure)
+        {
+            out << "ERROR: Positive pvwalk_search_depth requires Use NNUE set to pure." << endl;
             return;
         }
 
@@ -1882,6 +1917,7 @@ namespace Learner
         out << "  - smart fen skipping       : " << (params.smart_fen_skipping ? "true" : "false") << endl;
 
         out << "  - quiescence threshold     : " << params.quiescence_threshold << endl;
+        out << "  - pvwalk search depth      : " << params.pvwalk_search_depth << endl;
 
         out << "  - shallow search depth     : " << params.shallow_search_depth << endl;
 

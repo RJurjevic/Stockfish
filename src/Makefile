@@ -486,7 +486,7 @@ ifeq ($(blas), yes)
 		CXXFLAGS += -I/usr/local/opt/openblas/include
 		LDFLAGS += -L/usr/local/opt/openblas/lib -lcblas
 	else
-		CXXFLAGS += -I/mingw64/include/OpenBLAS
+		CXXFLAGS += -I$(MINGW_PREFIX)/include/openblas
 
 		ifeq ($(debug),yes)
 			LDFLAGS += -Wl,-static
